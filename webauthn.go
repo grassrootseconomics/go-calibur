@@ -6,7 +6,14 @@ import (
 	"math/big"
 	"strings"
 
-	"github.com/ethereum/go-ethereum/accounts/abi"
+	"github.com/lmittmann/w3"
+)
+
+// WebAuthn ABI encoder/decoder using w3.
+// We use a dummy function to encode/decode the WebAuthnAuth struct.
+var webAuthnAuthFunc = w3.MustNewFunc(
+	"encodeWebAuthnAuth((bytes authenticatorData,string clientDataJSON,uint256 challengeIndex,uint256 typeIndex,uint256 r,uint256 s))",
+	"",
 )
 
 // WebAuthn constants for clientDataJSON field positions.
@@ -61,6 +68,17 @@ func ParseWebAuthnAuthFromBrowser(
 	}, nil
 }
 
+// webAuthnAuthStruct is the struct type used for ABI encoding/decoding WebAuthnAuth.
+// Field order must match the Solidity struct.
+type webAuthnAuthStruct struct {
+	AuthenticatorData []byte   `abi:"authenticatorData"`
+	ClientDataJSON    string   `abi:"clientDataJSON"`
+	ChallengeIndex    *big.Int `abi:"challengeIndex"`
+	TypeIndex         *big.Int `abi:"typeIndex"`
+	R                 *big.Int `abi:"r"`
+	S                 *big.Int `abi:"s"`
+}
+
 // EncodeWebAuthnAuth ABI-encodes a WebAuthnAuth struct for use with Calibur.
 // This produces the signature bytes expected by KeyLib.verify() for WebAuthnP256 keys.
 func EncodeWebAuthnAuth(auth *WebAuthnAuth) ([]byte, error) {
@@ -68,39 +86,8 @@ func EncodeWebAuthnAuth(auth *WebAuthnAuth) ([]byte, error) {
 		return nil, errors.New("auth is nil")
 	}
 
-	// Use go-ethereum's ABI encoder to properly encode the struct
-	// The WebAuthn.WebAuthnAuth struct in Solidity:
-	// struct WebAuthnAuth {
-	//     bytes authenticatorData;  // dynamic
-	//     string clientDataJSON;    // dynamic
-	//     uint256 challengeIndex;
-	//     uint256 typeIndex;
-	//     uint256 r;
-	//     uint256 s;
-	// }
-	authType, err := abi.NewType("tuple", "", []abi.ArgumentMarshaling{
-		{Name: "authenticatorData", Type: "bytes"},
-		{Name: "clientDataJSON", Type: "string"},
-		{Name: "challengeIndex", Type: "uint256"},
-		{Name: "typeIndex", Type: "uint256"},
-		{Name: "r", Type: "uint256"},
-		{Name: "s", Type: "uint256"},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("creating ABI type: %w", err)
-	}
-
-	args := abi.Arguments{{Type: authType}}
-
-	// Create the struct value
-	authStruct := struct {
-		AuthenticatorData []byte
-		ClientDataJSON    string
-		ChallengeIndex    *big.Int
-		TypeIndex         *big.Int
-		R                 *big.Int
-		S                 *big.Int
-	}{
+	// Create the struct value matching Solidity's WebAuthn.WebAuthnAuth
+	authStruct := webAuthnAuthStruct{
 		AuthenticatorData: auth.AuthenticatorData,
 		ClientDataJSON:    auth.ClientDataJSON,
 		ChallengeIndex:    big.NewInt(int64(auth.ChallengeIndex)),
@@ -109,46 +96,32 @@ func EncodeWebAuthnAuth(auth *WebAuthnAuth) ([]byte, error) {
 		S:                 auth.S,
 	}
 
-	return args.Pack(authStruct)
+	// Use w3.Func to encode the struct as a function argument, then strip the 4-byte selector
+	encoded, err := webAuthnAuthFunc.EncodeArgs(authStruct)
+	if err != nil {
+		return nil, fmt.Errorf("encoding WebAuthnAuth: %w", err)
+	}
+
+	// Strip the 4-byte function selector to get just the ABI-encoded struct
+	return encoded[4:], nil
 }
 
 // DecodeWebAuthnAuth decodes ABI-encoded WebAuthnAuth bytes.
 func DecodeWebAuthnAuth(data []byte) (*WebAuthnAuth, error) {
-	// Use go-ethereum's ABI decoder
-	authType, err := abi.NewType("tuple", "", []abi.ArgumentMarshaling{
-		{Name: "authenticatorData", Type: "bytes"},
-		{Name: "clientDataJSON", Type: "string"},
-		{Name: "challengeIndex", Type: "uint256"},
-		{Name: "typeIndex", Type: "uint256"},
-		{Name: "r", Type: "uint256"},
-		{Name: "s", Type: "uint256"},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("creating ABI type: %w", err)
+	if len(data) < 32 {
+		return nil, errors.New("data too short for WebAuthnAuth")
 	}
 
-	args := abi.Arguments{{Type: authType}}
+	// Use w3.Func to decode - we need to prepend a dummy 4-byte selector
+	// because DecodeArgs expects calldata format
+	calldata := make([]byte, 4+len(data))
+	copy(calldata[:4], webAuthnAuthFunc.Selector[:])
+	copy(calldata[4:], data)
 
-	// Unpack into a map
-	unpacked, err := args.Unpack(data)
-	if err != nil {
-		return nil, fmt.Errorf("unpacking data: %w", err)
+	var authStruct webAuthnAuthStruct
+	if err := webAuthnAuthFunc.DecodeArgs(calldata, &authStruct); err != nil {
+		return nil, fmt.Errorf("decoding WebAuthnAuth: %w", err)
 	}
-
-	// Extract the struct from the unpacked result
-	if len(unpacked) == 0 {
-		return nil, errors.New("no data unpacked")
-	}
-
-	// The unpacked result is a struct with named fields
-	authStruct := unpacked[0].(struct {
-		AuthenticatorData []uint8  `json:"authenticatorData"`
-		ClientDataJSON    string   `json:"clientDataJSON"`
-		ChallengeIndex    *big.Int `json:"challengeIndex"`
-		TypeIndex         *big.Int `json:"typeIndex"`
-		R                 *big.Int `json:"r"`
-		S                 *big.Int `json:"s"`
-	})
 
 	return &WebAuthnAuth{
 		AuthenticatorData: authStruct.AuthenticatorData,

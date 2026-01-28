@@ -4,12 +4,18 @@ import (
 	"fmt"
 	"math/big"
 
-	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/lmittmann/w3"
 )
 
 // ErrNonceRequired is returned when a nonce is required but not provided.
 var ErrNonceRequired = fmt.Errorf("nonce is required for relayed execution: fetch via getSeq(key) or use your own nonce store")
+
+// funcEncodeCallsArray is used to encode Call[] for ERC-7821 executionData.
+var funcEncodeCallsArray = w3.MustNewFunc(
+	"encodeCalls((address to,uint256 value,bytes data)[])",
+	"",
+)
 
 // abiCall is the ABI-compatible representation of Call.
 type abiCall struct {
@@ -116,33 +122,10 @@ func EncodeERC7821Calldata(calls []Call, mode [32]byte) ([]byte, error) {
 
 // encodeCallsArray encodes a Call[] array for ERC-7821 executionData.
 func encodeCallsArray(calls []abiCall) ([]byte, error) {
-	callType, err := abi.NewType("tuple[]", "", []abi.ArgumentMarshaling{
-		{Name: "to", Type: "address"},
-		{Name: "value", Type: "uint256"},
-		{Name: "data", Type: "bytes"},
-	})
+	encoded, err := funcEncodeCallsArray.EncodeArgs(calls)
 	if err != nil {
-		return nil, fmt.Errorf("creating ABI type: %w", err)
+		return nil, fmt.Errorf("encoding calls array: %w", err)
 	}
-
-	callsForABI := make([]struct {
-		To    common.Address
-		Value *big.Int
-		Data  []byte
-	}, len(calls))
-
-	for i, c := range calls {
-		callsForABI[i] = struct {
-			To    common.Address
-			Value *big.Int
-			Data  []byte
-		}{
-			To:    c.To,
-			Value: c.Value,
-			Data:  c.Data,
-		}
-	}
-
-	args := abi.Arguments{{Type: callType}}
-	return args.Pack(callsForABI)
+	// Strip the 4-byte function selector to get raw ABI-encoded data
+	return encoded[4:], nil
 }
